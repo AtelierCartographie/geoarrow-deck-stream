@@ -1,5 +1,22 @@
 import { geoTransform, geoContains, geoArea, type GeoStream } from 'd3-geo';
 
+const CONTAINMENT_SAMPLES = 7;
+
+// A hole may touch its exterior at a vertex (enclaves), so a single probe vertex can sit on
+// the other ring's boundary and make geoContains answer false. Vote over spread vertices.
+function containsMostOf(
+  polyGeo: { type: 'Polygon'; coordinates: [number, number][][] },
+  probe: [number, number][]
+): boolean {
+  const n = probe.length;
+  const samples = Math.min(n, CONTAINMENT_SAMPLES);
+  let inside = 0;
+  for (let k = 0; k < samples; k++) {
+    if (geoContains(polyGeo, probe[Math.floor((k * n) / samples)])) inside++;
+  }
+  return inside * 2 >= samples;
+}
+
 export function createRewindStream(simple: boolean = true): { stream: (s: GeoStream) => GeoStream } {
   // Use typed arrays or generic arrays but manage strict typing to avoid "any"
   let ring: [number, number][] = [];
@@ -72,8 +89,7 @@ export function createRewindStream(simple: boolean = true): { stream: (s: GeoStr
           if (ringCount > 1) {
             // Check containment of first hole
             // Exterior must contain the hole's first point
-            const holePoint = polygon[1][0];
-            if (!geoContains(polyGeo, holePoint)) {
+            if (!containsMostOf(polyGeo, polygon[1])) {
               shouldReverse = true;
             }
           } else if (simple) {
@@ -87,8 +103,7 @@ export function createRewindStream(simple: boolean = true): { stream: (s: GeoStr
           // Hole
           // Hole (CW) SHOULD contain the exterior's first point (because CW hole = "everything except the hole")
           // If it DOES NOT contain the exterior point, it means it's CCW (small polygon), so we reverse it.
-          const exteriorPoint = polygon[0][0];
-          if (!geoContains(polyGeo, exteriorPoint)) {
+          if (!containsMostOf(polyGeo, polygon[0])) {
             shouldReverse = true;
           }
         }
