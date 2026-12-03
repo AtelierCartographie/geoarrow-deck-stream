@@ -194,6 +194,9 @@ export interface ParserOptions {
   /**
    * Correct spherical ring winding (Right-Hand Rule) before projection.
    * Necessary for polygons covering large areas or crossing antimeridian.
+   * Each ring is wound from its own spherical area (exterior below a hemisphere,
+   * holes as its complement), so polygons larger than a hemisphere are not supported.
+   * Zero-area holes are dropped.
    * @default true
    */
   rewind?: boolean;

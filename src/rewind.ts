@@ -1,30 +1,26 @@
-import { geoTransform, geoContains, geoArea, type GeoStream } from 'd3-geo';
+import { geoTransform, geoArea, type GeoStream } from 'd3-geo';
 
-const CONTAINMENT_SAMPLES = 7;
+const HEMISPHERE = 2 * Math.PI;
+const SPHERE = 4 * Math.PI;
 
-// A hole may touch its exterior at a vertex (enclaves), so a single probe vertex can sit on
-// the other ring's boundary and make geoContains answer false. Vote over spread vertices.
-function containsMostOf(
-  polyGeo: { type: 'Polygon'; coordinates: [number, number][][] },
-  probe: [number, number][]
-): boolean {
-  const n = probe.length;
-  const samples = Math.min(n, CONTAINMENT_SAMPLES);
-  let inside = 0;
-  for (let k = 0; k < samples; k++) {
-    if (geoContains(polyGeo, probe[Math.floor((k * n) / samples)])) inside++;
-  }
-  return inside * 2 >= samples;
-}
+// Spherical area (steradians) below which a ring is a sliver: zero-area holes come out of
+// geoArea as ±1e-17 noise, so their winding cannot be decided, and they cover nothing
+// (1e-15 sr is about 0.04 m² on Earth). Such rings are dropped.
+const DEGENERATE_AREA = 1e-15;
 
-export function createRewindStream(simple: boolean = true): { stream: (s: GeoStream) => GeoStream } {
-  // Use typed arrays or generic arrays but manage strict typing to avoid "any"
+/**
+ * Rewinds polygon rings to d3-geo's convention: the exterior encloses less than a hemisphere,
+ * and each hole is wound as the complement of the small area it cuts out.
+ *
+ * Each ring's winding is decided from its own spherical area, never from the other rings:
+ * a hole that touches its exterior (enclaves) or has no area would otherwise flip the
+ * exterior and turn the polygon into the whole sphere. Polygons larger than a hemisphere
+ * are therefore not supported.
+ */
+export function createRewindStream(): { stream: (s: GeoStream) => GeoStream } {
   let ring: [number, number][] = [];
-  let polygon: [number, number][][] = [];
+  let polygon: [number, number][][] | null = null;
 
-  // Reusable objects for D3 checks to avoid allocating distinct objects per feature if possible
-  // NOTE: D3 geometry objects are simple JSON, we create them on the fly.
-  
   return geoTransform({
     polygonStart() {
       // @ts-ignore
@@ -33,7 +29,7 @@ export function createRewindStream(simple: boolean = true): { stream: (s: GeoStr
     },
     lineStart() {
       if (polygon) {
-        ring = []; 
+        ring = [];
         polygon.push(ring);
       } else {
         // @ts-ignore
@@ -48,8 +44,7 @@ export function createRewindStream(simple: boolean = true): { stream: (s: GeoStr
     },
     point(x, y) {
       if (polygon) {
-        // CRITICAL PATH: This allocation [x,y] happens for every vertex.
-        // Unavoidable if using d3.geoContains later which expects GeoJSON structure.
+        // geoArea needs GeoJSON rings, so every vertex is buffered as a pair.
         ring.push([x, y]);
       } else {
         // @ts-ignore
@@ -57,95 +52,48 @@ export function createRewindStream(simple: boolean = true): { stream: (s: GeoStr
       }
     },
     polygonEnd() {
-      const ringCount = polygon.length;
-      
-      // Optimization: If simple polygon (no holes) and we trust input winding (optionally),
-      // we could skip checks. But here we assume input is dirty.
+      const rings = polygon ?? [];
+      polygon = null;
+      ring = [];
 
-      for (let i = 0; i < ringCount; i++) {
-        const currentRing = polygon[i];
-        if (currentRing.length < 3) continue; // Degenerate ring
-
-        // Ensure closure for D3 logic
-        const start = currentRing[0];
-        const end = currentRing[currentRing.length - 1];
-        const isClosed = start[0] === end[0] && start[1] === end[1];
-        
-        // GeoJSON for D3 analysis requires closure
-        if (!isClosed) {
-          currentRing.push([start[0], start[1]]);
+      for (let i = 0; i < rings.length; i++) {
+        const current = rings[i];
+        const start = current[0];
+        const end = current[current.length - 1];
+        // GeoJSON rings for d3 analysis must be closed; the closing vertex is not streamed.
+        if (start && (start[0] !== end[0] || start[1] !== end[1])) {
+          current.push([start[0], start[1]]);
         }
 
-        let shouldReverse = false;
-        
-        // We construct a temporary GeoJSON object for D3 algorithms
-        const polyGeo = {
-          type: "Polygon" as const,
-          coordinates: [currentRing]
-        };
-
-        if (i === 0) {
-          // Exterior Ring
-          if (ringCount > 1) {
-            // Check containment of first hole
-            // Exterior must contain the hole's first point
-            if (!containsMostOf(polyGeo, polygon[1])) {
-              shouldReverse = true;
-            }
-          } else if (simple) {
-             // Single Ring: Check size. 
-             // If larger than hemisphere (2*PI), it's likely inverted "ocean" polygon.
-             if (geoArea(polyGeo) > 2 * Math.PI) {
-               shouldReverse = true;
-             }
+        const area = current.length < 4 ? 0 : geoArea({ type: 'Polygon', coordinates: [current] });
+        const outward = area > HEMISPHERE;
+        if (Math.min(area, SPHERE - area) < DEGENERATE_AREA) {
+          // A degenerate exterior leaves nothing for its holes to cut: drop the whole polygon.
+          if (i === 0) {
+            rings.length = 0;
+            break;
           }
-        } else {
-          // Hole
-          // Hole (CW) SHOULD contain the exterior's first point (because CW hole = "everything except the hole")
-          // If it DOES NOT contain the exterior point, it means it's CCW (small polygon), so we reverse it.
-          if (!containsMostOf(polyGeo, polygon[0])) {
-            shouldReverse = true;
-          }
+          rings.splice(i--, 1);
+          continue;
         }
-
-        if (shouldReverse) {
-          currentRing.reverse();
-        }
-        
-        // Remove the closure point we added if it wasn't there originally?
-        // Actually, for d3-geo streaming output, we usually DO NOT repeat the last point.
-        // d3-geo `lineEnd` implies closure.
-        // If we reversed, the points are swapped.
-        // We will just iterate length-1 if it is closed.
+        // Exterior: small side inward. Hole: d3 reads it as the complement, so the wide side.
+        if (i === 0 ? outward : !outward) current.reverse();
       }
 
-      // Stream Output
-      for (const r of polygon) {
+      for (const r of rings) {
         // @ts-ignore
         this.stream.lineStart();
-        
-        const len = r.length;
-        // Determine if we need to trim the last point (if closed loop)
-        // because stream.lineEnd() closes it virtually.
-        const start = r[0];
-        const end = r[len - 1];
-        const effectivelyClosed = start[0] === end[0] && start[1] === end[1];
-        const outputLen = effectivelyClosed ? len - 1 : len;
-        
-        for (let j = 0; j < outputLen; j++) {
+        // Rings are closed above; lineEnd closes them again for d3.
+        for (let j = 0; j < r.length - 1; j++) {
           // @ts-ignore
           this.stream.point(r[j][0], r[j][1]);
         }
         // @ts-ignore
         this.stream.lineEnd();
       }
-      
+
       // @ts-ignore
       this.stream.polygonEnd();
-      
-      // Release memory helpers
-      polygon = []; // Assigning new array might be safer than .length=0 for type stability in loop
-      ring = [];
     }
   });
 }

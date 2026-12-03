@@ -229,7 +229,7 @@ describe("createPolygonSink through d3 projection clipping", () => {
     const sink = createPolygonSink();
     sink.setFeatureId(featureId);
     const projected = projection.stream(sink as unknown as GeoStream);
-    const stream = createRewindStream(true).stream(projected);
+    const stream = createRewindStream().stream(projected);
     streamBundle(stream, rings);
     return sink.finalize();
   }
