@@ -843,7 +843,7 @@ export function parsePolygonsToSolid(
   let stream = projectedStream;
 
   if (shouldRewind) {
-    const rewind = createRewindStream(true);
+    const rewind = createRewindStream();
     stream = rewind.stream(projectedStream);
   }
 
